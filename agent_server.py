@@ -48,6 +48,7 @@ async def connect_etabs():
 @app.post("/api/modelar")
 async def ejecutar_modelado(payload: ModelPayload):
     """Recibe el JSON definitivo e inyecta la estructura en ETABS"""
+    logger.info("Petición de modelado recibida desde la Web.")
     try:
         logger.info("Petición de modelado recibida desde la Web.")
         writer = LocalEtabsWriter(model_json=payload.modelData)
@@ -59,7 +60,7 @@ async def ejecutar_modelado(payload: ModelPayload):
     except ConnectionError as ce:
         raise HTTPException(status_code=400, detail=str(ce))
     except Exception as e:
-        logger.error(f"Error durante el modelado: {str(e)}")
+        logger.error("Error durante el modelado", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Fallo en la inyección de ETABS: {str(e)}")
 
 if __name__ == "__main__":
