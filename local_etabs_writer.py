@@ -5,9 +5,60 @@ import logging
 logger = logging.getLogger("Revit2Etabs.LocalAgent.Writer")
 
 class LocalEtabsWriter:
-    def __init__(self, model_json: dict):
+    def __init__(self, model_json: dict, export_materials: bool = False, modify_section_names: bool = True):
         self.data = model_json
+        self.export_materials = export_materials
+        self.modify_section_names = modify_section_names
+        self.section_name_map = {}
         self.SapModel = None
+
+    def _get_existing_materials(self):
+        try:
+            res = self.SapModel.PropMaterial.GetNameList()
+            if isinstance(res, (list, tuple)) and len(res) >= 2:
+                return [name for name in res[1] if name]
+        except Exception as e:
+            logger.warning(f"No se pudieron obtener materiales con GetNameList: {str(e)}")
+        return self._get_existing_items_from_table("Material List", "Material")
+
+    def _get_existing_frame_sections(self):
+        try:
+            res = self.SapModel.PropFrame.GetNameList()
+            if isinstance(res, (list, tuple)) and len(res) >= 2:
+                return [name for name in res[1] if name]
+        except Exception:
+            pass
+        return self._get_existing_items_from_table("Frame Section Property Definitions - Concrete Rectangular", "Name")
+
+    def _get_existing_wall_sections(self):
+        try:
+            res = self.SapModel.PropArea.GetNameList()
+            if isinstance(res, (list, tuple)) and len(res) >= 2:
+                return [name for name in res[1] if name]
+        except Exception:
+            pass
+        return self._get_existing_items_from_table("Wall Property Definitions - Specified", "Name")
+
+    def _get_existing_slab_sections(self):
+        try:
+            res = self.SapModel.PropArea.GetNameList()
+            if isinstance(res, (list, tuple)) and len(res) >= 2:
+                return [name for name in res[1] if name]
+        except Exception:
+            pass
+        return self._get_existing_items_from_table("Slab Property Definitions", "Name")
+
+    def _get_existing_items_from_table(self, table_key, column_name):
+        try:
+            res = self.SapModel.DatabaseTables.GetTableForDisplayArray(table_key, GroupName="")
+            if res and len(res) >= 5:
+                cols, n_rows, rows = res[2], res[3], res[4]
+                if column_name in cols:
+                    col_idx = cols.index(column_name)
+                    return [rows[i * len(cols) + col_idx] for i in range(n_rows)]
+        except Exception as e:
+            logger.warning(f"Error al consultar la tabla {table_key}: {str(e)}")
+        return []
 
     def _is_success(self, ret):
         if isinstance(ret, (tuple, list)):
@@ -50,12 +101,30 @@ class LocalEtabsWriter:
         return summary
 
     def _write_materials(self):
+        existing_materials = self._get_existing_materials()
+        
+        # Si no exportamos materiales, nos aseguramos de que "H30" esté creado en el modelo
+        if not self.export_materials:
+            if "H30" not in existing_materials:
+                try:
+                    # 2 = Concrete
+                    ret = self.SapModel.PropMaterial.SetMaterial("H30", 2)
+                    if ret == 0:
+                        return 1
+                except Exception as e:
+                    logger.error(f"Error al definir material por defecto H30: {str(e)}")
+            return 0
+            
         materials_list = self.data.get("materials", [])
         created_count = 0
         for mat in materials_list:
             mat_name = mat.get("name")
             if not mat_name:
                 continue
+            # No sobreescribir material existente
+            if mat_name in existing_materials:
+                continue
+                
             mat_type_str = mat.get("type", "Concrete")
             # 1 = Steel, 2 = Concrete
             mat_type = 2 if mat_type_str == 'Concrete' else 1
@@ -83,35 +152,85 @@ class LocalEtabsWriter:
     def _write_sections(self):
         sections_dict = self.data.get("sections", {})
         created_count = 0
+        
+        # Obtener secciones existentes para no duplicar/sobreescribir
+        existing_frames = self._get_existing_frame_sections()
+        existing_walls = self._get_existing_wall_sections()
+        existing_slabs = self._get_existing_slab_sections()
+        
+        # Llevar registro de las secciones creadas/procesadas en este bucle
+        defined_in_this_run = set()
+        
         for sec_name, sec_info in sections_dict.items():
             sec_type = sec_info.get("type")
-            mat_name = sec_info.get("material", "H30")
+            mat_name = "H30" if not self.export_materials else sec_info.get("material", "H30")
             params = sec_info.get("parameters", {})
             
+            # Si Modificar Nombre Secciones: es True, modificar nombres segun criterio
+            if self.modify_section_names:
+                if sec_type == 'Frame':
+                    width = params.get("width", 0.2)
+                    height = params.get("height", 0.6)
+                    new_name = f"V-{int(width*100)}/{int(height*100)}"
+                elif sec_type == 'Wall':
+                    thickness = params.get("thickness", 0.2)
+                    new_name = f"M-{int(thickness*100)}"
+                elif sec_type == 'Slab':
+                    thickness = params.get("thickness", 0.15)
+                    new_name = f"L-{int(thickness*100)}"
+                else:
+                    new_name = sec_name
+            else:
+                new_name = sec_name
+                
+            # Mapear siempre el nombre original al nuevo para elements
+            self.section_name_map[sec_name] = new_name
+            
+            # Verificar si ya existe en ETABS o fue definido en este bucle
+            if sec_type == 'Frame':
+                if new_name in existing_frames or new_name in defined_in_this_run:
+                    if new_name not in defined_in_this_run:
+                        created_count += 1
+                        defined_in_this_run.add(new_name)
+                    continue
+            elif sec_type == 'Wall':
+                if new_name in existing_walls or new_name in defined_in_this_run:
+                    if new_name not in defined_in_this_run:
+                        created_count += 1
+                        defined_in_this_run.add(new_name)
+                    continue
+            elif sec_type == 'Slab':
+                if new_name in existing_slabs or new_name in defined_in_this_run:
+                    if new_name not in defined_in_this_run:
+                        created_count += 1
+                        defined_in_this_run.add(new_name)
+                    continue
+                    
             try:
                 ret = -1
                 if sec_type == 'Frame':
                     width = params.get("width", 0.2)
                     height = params.get("height", 0.6)
                     # En ETABS: SetRectangle(Name, MatProp, Depth, Width)
-                    ret = self.SapModel.PropFrame.SetRectangle(sec_name, mat_name, height, width)
+                    ret = self.SapModel.PropFrame.SetRectangle(new_name, mat_name, height, width)
                     if ret == 0:
                         try:
-                            self.SapModel.PropFrame.SetModifiers(sec_name, [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0])
-                            self.SapModel.PropFrame.SetRebarBeam(sec_name, mat_name, mat_name, 0.04, 0.04, 0, 0, 0, 0)
+                            self.SapModel.PropFrame.SetModifiers(new_name, [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+                            self.SapModel.PropFrame.SetRebarBeam(new_name, mat_name, mat_name, 0.04, 0.04, 0, 0, 0, 0)
                         except Exception:
                             pass
                 elif sec_type == 'Wall':
                     thickness = params.get("thickness", 0.2)
-                    ret = self.SapModel.PropArea.SetWall(sec_name, 1, 1, mat_name, thickness)
+                    ret = self.SapModel.PropArea.SetWall(new_name, 1, 1, mat_name, thickness)
                 elif sec_type == 'Slab':
                     thickness = params.get("thickness", 0.15)
-                    ret = self.SapModel.PropArea.SetSlab(sec_name, 0, 1, mat_name, thickness)
+                    ret = self.SapModel.PropArea.SetSlab(new_name, 0, 1, mat_name, thickness)
                 
                 if ret == 0:
                     created_count += 1
+                    defined_in_this_run.add(new_name)
             except Exception as e:
-                logger.error(f"Error al definir sección {sec_name}: {str(e)}")
+                logger.error(f"Error al definir sección {new_name} (original: {sec_name}): {str(e)}")
         return created_count
 
     def _write_stories(self):
@@ -246,6 +365,7 @@ class LocalEtabsWriter:
             # b["p1"] -> [x1, y1, z1] | b["p2"] -> [x2, y2, z2]
             p1, p2 = b["p1"], b["p2"]
             section_name = b["section"]
+            section_name = self.section_name_map.get(section_name, section_name)
             
             # Inyección atómica por coordenadas a través del SapModel de la API COM
             # Reemplaza el polimorfismo previo de b.to_etabs_command() por la ejecución directa
@@ -262,6 +382,7 @@ class LocalEtabsWriter:
         for col in columns:
             p1, p2 = col["p1"], col["p2"]
             section_name = col["section"]
+            section_name = self.section_name_map.get(section_name, section_name)
             ret = self.SapModel.FrameObj.AddByCoord(p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], "", section_name, "None")
             if self._is_success(ret): frame_count += 1
 
@@ -271,6 +392,7 @@ class LocalEtabsWriter:
             # w["points"] -> Lista de puntos [[x1,y1,z1], [x2,y2,z2]...] que componen el polígono analítico
             pts = w["points"]
             section_name = w["section"]
+            section_name = self.section_name_map.get(section_name, section_name)
             
             # Convertimos la lista de puntos a arrays planos requeridos por comtypes API de ETABS
             x_coords = [p[0] for p in pts]
