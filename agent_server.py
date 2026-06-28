@@ -4,6 +4,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import uvicorn
 import logging
+import json
+import os
 
 # Importamos nuestro escritor adaptado a la Web
 from local_etabs_writer import LocalEtabsWriter
@@ -33,6 +35,40 @@ class ModelPayload(BaseModel):
 async def get_status():
     """Permite a la web saber si el conector está corriendo en segundo plano"""
     return {"status": "online", "message": "Agente Local activo y escuchando."}
+
+@app.post("/api/saveRevit")
+async def save_revit(payload: dict):
+    """Recibe el JSON de Revit y lo guarda en disco"""
+    try:
+        cur_dir = os.path.dirname(__file__)
+        output_path = os.path.join(cur_dir, "revit_model.json")
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=4)
+        logger.info(f"Revit JSON saved successfully to {output_path}")
+        return {"status": "success", "message": "JSON de Revit guardado en el servidor.", "path": output_path}
+    except Exception as e:
+        logger.error(f"Error al guardar el JSON de Revit: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"No se pudo guardar el JSON de Revit: {str(e)}")
+
+@app.get("/api/getRevit")
+async def get_revit():
+    """Entrega el JSON de Revit guardado anteriormente"""
+    cur_dir = os.path.dirname(__file__)
+    file_path = os.path.join(cur_dir, "revit_model.json")
+    logger.info(f"LEYENDO EL JSON en {file_path}")
+    if not os.path.exists(file_path):
+        raise HTTPException(
+            status_code=404, 
+            detail="Aún no se ha exportado el modelo desde Revit."
+        )
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data
+    except Exception as e:
+        logger.error(f"Error al leer el archivo JSON de Revit: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error al leer el modelo: {str(e)}")
+
 
 @app.post("/api/connect")
 async def connect_etabs():
