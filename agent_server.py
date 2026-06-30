@@ -9,6 +9,7 @@ import os
 
 # Importamos nuestro escritor adaptado a la Web
 from local_etabs_writer import LocalEtabsWriter
+from local_etabs_reader import LocalEtabsReader
 
 # Configuración de logs local
 logging.basicConfig(level=logging.INFO)
@@ -69,6 +70,19 @@ async def get_revit():
         logger.error(f"Error al leer el archivo JSON de Revit: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Error al leer el modelo: {str(e)}")
 
+@app.get("/api/getEtabs")
+async def get_etabs():
+    """Conecta a ETABS, lee el modelo activo y lo retorna en formato JSON de MTWeb"""
+    logger.info("Petición GET /api/getEtabs recibida.")
+    try:
+        reader = LocalEtabsReader()
+        model_data = reader.read_model()
+        return model_data
+    except ConnectionError as ce:
+        raise HTTPException(status_code=400, detail=str(ce))
+    except Exception as e:
+        logger.error("Error al leer el modelo de ETABS", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Error al leer el modelo de ETABS: {str(e)}")
 
 @app.post("/api/connect")
 async def connect_etabs():
