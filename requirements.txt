@@ -1,0 +1,4 @@
+comtypes==1.4.16
+fastapi>=0.117,<1
+pydantic>=2.10,<3
+uvicorn>=0.35,<1
