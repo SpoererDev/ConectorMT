@@ -1,6 +1,7 @@
 # local_etabs_writer.py
 import comtypes.client
 import logging
+import math
 
 logger = logging.getLogger("Revit2Etabs.LocalAgent.Writer")
 
@@ -354,6 +355,135 @@ class LocalEtabsWriter:
             logger.error(f"Error al escribir grillas en ETABS: {str(e)}")
             return 0
 
+    #def _write_elements(self):
+    #    frame_count = 0
+    #    shell_count = 0
+#
+    #    # --- DIBUJAR VIGAS Y COLUMNAS ---
+    #    # En la web recolectamos las vigas/columnas ya optimizadas con sus coordenadas directas
+    #    beams = self.data.get("beams", [])
+    #    for b in beams:
+    #        # b["p1"] -> [x1, y1, z1] | b["p2"] -> [x2, y2, z2]
+    #        p1, p2 = b["p1"], b["p2"]
+    #        section_name = b["section"]
+    #        section_name = self.section_name_map.get(section_name, section_name)
+    #        
+    #        # Inyección atómica por coordenadas a través del SapModel de la API COM
+    #        # Reemplaza el polimorfismo previo de b.to_etabs_command() por la ejecución directa
+    #        ret = self.SapModel.FrameObj.AddByCoord(
+    #            p1[0], p1[1], p1[2],
+    #            p2[0], p2[1], p2[2],
+    #            "", section_name, "None"
+    #        )
+    #        if self._is_success(ret): # Éxito en la API de CSI
+    #            frame_count += 1
+#
+    #    # Mismo procedimiento para columnas
+    #    columns = self.data.get("columns", [])
+    #    for col in columns:
+    #        p1, p2 = col["p1"], col["p2"]
+    #        section_name = col["section"]
+    #        section_name = self.section_name_map.get(section_name, section_name)
+    #        ret = self.SapModel.FrameObj.AddByCoord(p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], "", section_name, "None")
+    #        if self._is_success(ret): frame_count += 1
+
+    @staticmethod
+    def _remove_duplicate_points(points, tol=1e-4):
+        """Elimina puntos consecutivos duplicados o polígonos cerrados redundantemente"""
+        if not points or len(points) <= 1:
+            return points
+        cleaned = []
+        for p in points:
+            if not cleaned:
+                cleaned.append(p)
+                continue
+            prev = cleaned[-1]
+            dist_sq = (p[0] - prev[0])**2 + (p[1] - prev[1])**2 + (p[2] - prev[2])**2
+            if dist_sq > tol**2:
+                cleaned.append(p)
+        # Si el último punto es idéntico al primero, remover el último
+        if len(cleaned) > 2:
+            first = cleaned[0]
+            last = cleaned[-1]
+            dist_sq = (last[0] - first[0])**2 + (last[1] - first[1])**2 + (last[2] - first[2])**2
+            if dist_sq <= tol**2:
+                cleaned.pop()
+        return cleaned
+
+    @staticmethod
+    def _order_points_counter_clockwise(points):
+        """
+        Ordena una lista de puntos 3D [[x, y, z], ...] para formar un polígono
+        plano en sentido antihorario (counter-clockwise).
+        
+        - Muros (elementos verticales con delta Z > tol y delta XY > tol):
+          Se proyectan sobre el plano de elevación local (eje longitudinal u, eje vertical v = +Z).
+          El ordenamiento por atan2(v, u) creciente garantiza el recorrido continuo
+          antihorario: base-izq -> base-der -> sup-der -> sup-izq.
+        - Losas / Planos horizontales (delta XY > tol):
+          Se proyectan en el plano XY y se ordenan por atan2(y - cy, x - cx) en sentido antihorario.
+        """
+        if not points or len(points) < 3:
+            return points
+
+        n = len(points)
+        cx = sum(p[0] for p in points) / n
+        cy = sum(p[1] for p in points) / n
+        cz = sum(p[2] for p in points) / n
+
+        min_z = min(p[2] for p in points)
+        max_z = max(p[2] for p in points)
+        dz = max_z - min_z
+
+        dx_vals = [p[0] - cx for p in points]
+        dy_vals = [p[1] - cy for p in points]
+        max_xy_dist_sq = max(dx**2 + dy**2 for dx, dy in zip(dx_vals, dy_vals))
+        d_xy = math.sqrt(max_xy_dist_sq)
+
+        # Caso 1: Elemento Vertical (Muro)
+        if dz > 1e-4 and d_xy > 1e-4:
+            # Encontrar la dirección longitudinal del muro en planta (plano XY)
+            best_dx, best_dy = 0.0, 0.0
+            best_dist = -1.0
+            for p in points:
+                p_dx = p[0] - cx
+                p_dy = p[1] - cy
+                dist = math.hypot(p_dx, p_dy)
+                if dist > best_dist:
+                    best_dist = dist
+                    best_dx = p_dx
+                    best_dy = p_dy
+
+            if best_dist > 1e-6:
+                dir_x = best_dx / best_dist
+                dir_y = best_dy / best_dist
+            else:
+                dir_x, dir_y = 1.0, 0.0
+
+            # Orientación consistente: preferentemente de izq a der en el eje X (o Y si X=0)
+            if dir_x < -1e-6 or (abs(dir_x) <= 1e-6 and dir_y < -1e-6):
+                dir_x = -dir_x
+                dir_y = -dir_y
+
+            def get_wall_angle(p):
+                u = (p[0] - cx) * dir_x + (p[1] - cy) * dir_y
+                v = p[2] - cz
+                return math.atan2(v, u)
+
+            return sorted(points, key=get_wall_angle)
+
+        # Caso 2: Elemento Horizontal (Losa / Slab)
+        elif d_xy > 1e-4:
+            def get_slab_angle(p):
+                u = p[0] - cx
+                v = p[1] - cy
+                return math.atan2(v, u)
+
+            return sorted(points, key=get_slab_angle)
+
+        # Caso 3: Fallback general
+        return points
+
     def _write_elements(self):
         frame_count = 0
         shell_count = 0
@@ -390,17 +520,31 @@ class LocalEtabsWriter:
         walls = self.data.get("walls", [])
         for w in walls:
             # w["points"] -> Lista de puntos [[x1,y1,z1], [x2,y2,z2]...] que componen el polígono analítico
-            pts = w["points"]
-            section_name = w["section"]
+            pts = w.get("points", [])
+            if not pts or len(pts) < 3:
+                continue
+
+            # 1. Eliminar duplicados iniciales
+            cleaned_pts = self._remove_duplicate_points(pts)
+            if len(cleaned_pts) < 3:
+                continue
+
+            # 2. Ordenar nodos estrictamente en sentido antihorario (CCW)
+            ordered_pts = self._order_points_counter_clockwise(cleaned_pts)
+            ordered_pts = self._remove_duplicate_points(ordered_pts)
+            if len(ordered_pts) < 3:
+                continue
+
+            section_name = w.get("section", "")
             section_name = self.section_name_map.get(section_name, section_name)
             
             # Convertimos la lista de puntos a arrays planos requeridos por comtypes API de ETABS
-            x_coords = [p[0] for p in pts]
-            y_coords = [p[1] for p in pts]
-            z_coords = [p[2] for p in pts]
+            x_coords = [p[0] for p in ordered_pts]
+            y_coords = [p[1] for p in ordered_pts]
+            z_coords = [p[2] for p in ordered_pts]
             
             ret = self.SapModel.AreaObj.AddByCoord(
-                len(pts), x_coords, y_coords, z_coords, 
+                len(ordered_pts), x_coords, y_coords, z_coords, 
                 "", section_name, "None"
             )
             if self._is_success(ret):
