@@ -1,5 +1,5 @@
 # agent_server.py
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import uvicorn
@@ -17,14 +17,36 @@ logger = logging.getLogger("Revit2Etabs.LocalAgent")
 
 app = FastAPI(title="Revit2Etabs Local Loopback Agent")
 
-# ⚠️ CRÍTICO: Permitir que tu aplicación Web (React) hable con el localhost
+local_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+configured_origins = [
+    origin.strip()
+    for origin in os.getenv("MTWEB_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # En producción, cambia "*" por tu dominio real (ej: ["https://tuapp.com"])
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[*local_origins, *configured_origins],
+    allow_origin_regex=os.getenv(
+        "MTWEB_ORIGIN_REGEX",
+        r"^https://mtweb(?:-[a-z0-9-]+)*\.vercel\.app$",
+    ),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
+
+
+@app.middleware("http")
+async def allow_private_network_preflight(request: Request, call_next):
+    """Autoriza el preflight de navegadores que protegen el acceso a loopback."""
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 # Estructura básica esperada para el modelado
 class ModelPayload(BaseModel):
